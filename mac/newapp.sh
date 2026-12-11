@@ -4,6 +4,8 @@
 
 set -xeuo pipefail
 
+newapp_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
 yes n | npm create vite@latest app -- --template react-ts || true
 mkdir -p .github/workflows
 cat >.github/workflows/build_react.sh <<'EOF'
@@ -99,7 +101,9 @@ jobs:
       - run: bash .github/workflows/build_react.sh
       - run: bash .github/workflows/deploy_to_firebase.sh '${{ secrets.SA_KEY }}'
 EOF
-mkdir -p app/src/app_x/config
+mkdir -p app/src/app_x/config app/src/app_x/styles
+cp -R "$newapp_dir/newapp-assets/fonts" app/src/app_x/styles/
+cp "$newapp_dir/newapp-assets/fonts.css" app/src/app_x/styles/fonts.css
 cat >app/src/app_x/config/sha_x.json <<'EOF'
 {
   "time": "",
@@ -120,6 +124,7 @@ export function getShaX(): ShaX {
 EOF
 cat >app/src/app_x/index.tsx <<'EOF'
 import { getShaX } from "./config/sha_x";
+import "./styles/fonts.css";
 
 export default function AppX() {
   return <pre>{JSON.stringify(getShaX(), null, 2)}</pre>;
@@ -147,6 +152,10 @@ Agent rules for this repo:
 - Before creating or changing UI, read that file and follow its
   typography, title styling, colors, backgrounds, borders, and surfaces.
   This includes its Comic Sans title font and pink title color.
+- Use `var(--app-title-font)` from `app/src/app_x/styles/fonts.css` for title
+  typography. It keeps native Comic Sans and bundles Comic Relief for devices
+  without it, including iPhones. Keep the font asset and OFL license; never
+  replace this stack with generic `cursive` or a remote font dependency.
 - Do not substitute a different visual theme. If the reference is
   unavailable, report that before making visual changes.
 - The app should generally be night mode, modular, with good organization, and files not too big.
