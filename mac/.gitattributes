@@ -1,0 +1,2 @@
+brainstorm_plan_archive.sh text eol=lf
+tests/brainstorm_plan_archive_test.sh text eol=lf
