@@ -56,6 +56,7 @@ function makeShort({
   };
   const item = {
     ...makeElement(layout),
+    closest: () => null,
     querySelectorAll(selector) {
       if (selector === "video") return [video];
       if (selector === 'a[href*="/shorts/"]')
@@ -223,12 +224,24 @@ function makePollingHarness(shorts, extraVideos = []) {
     selector === 'button[aria-label="Next video" i]'
       ? [...unrelatedControls, ...controls]
       : originalQuery(selector);
-  const window = { location: { pathname: shortPath } };
+  const listeners = new Map();
+  const window = {
+    location: { pathname: shortPath },
+    innerHeight: viewport.height,
+    addEventListener(type, fn, capture) {
+      if (capture) listeners.set(type, fn);
+    },
+    removeEventListener(type, fn, capture) {
+      if (capture && listeners.get(type) === fn) listeners.delete(type);
+    },
+  };
   vm.runInNewContext(fs.readFileSync(require.resolve("./youtube.js"), "utf8"), {
     document: doc,
     window,
     innerWidth: viewport.width,
-    innerHeight: viewport.height,
+    get innerHeight() {
+      return window.innerHeight;
+    },
     URL,
     Date: class extends Date {
       static now() {
@@ -251,6 +264,17 @@ function makePollingHarness(shorts, extraVideos = []) {
       clock += ms;
       timers.get(120)();
     },
+    scrollBlocked(target, type = "scroll") {
+      let blocked = false;
+      listeners.get(type)?.({
+        type,
+        target,
+        stopPropagation() {
+          blocked = true;
+        },
+      });
+      return blocked;
+    },
     logs,
     clicks: () => clicks,
     window,
@@ -259,6 +283,62 @@ function makePollingHarness(shorts, extraVideos = []) {
     unrelatedControls,
   };
 }
+
+function makeResizingFeed() {
+  const short = makeShort({
+    videoProps: { currentTime: 27.82, duration: 36.801 },
+  });
+  const feed = { scrollTop: 9 * 666 };
+  const row = {
+    isConnected: true,
+    offsetTop: feed.scrollTop,
+    closest: (selector) => (selector === "#shorts-container" ? feed : null),
+  };
+  short.item.closest = (selector) =>
+    selector === "#shorts-inner-container > div" ? row : null;
+  const harness = makePollingHarness([short]);
+  function resize(height) {
+    harness.window.innerHeight = height;
+    row.offsetTop = feed.scrollTop = 9 * (height - 80);
+  }
+  resize(746);
+  harness.tick();
+  return { harness, row, feed, resize };
+}
+
+test("ignores Chrome re-snapping the same Short when the viewport grows or shrinks", () => {
+  const { harness, feed, resize } = makeResizingFeed();
+  for (const height of [802, 746]) {
+    resize(height);
+    // A poll can see the new geometry before Chrome delivers the scroll.
+    harness.tick();
+    assert.equal(harness.scrollBlocked(feed), true);
+    assert.equal(harness.scrollBlocked(feed, "scrollend"), true);
+    assert.equal(harness.scrollBlocked(feed), false);
+  }
+  assert.equal(harness.clicks(), 0);
+});
+
+test("passes through manual navigation and unrelated scrolls during resize", () => {
+  const { harness, row, feed, resize } = makeResizingFeed();
+  resize(802);
+  assert.equal(harness.scrollBlocked({}), false);
+  feed.scrollTop += 20;
+  assert.equal(harness.scrollBlocked(feed), false);
+  feed.scrollTop = row.offsetTop;
+  harness.window.location.pathname = "/shorts/new";
+  assert.equal(harness.scrollBlocked(feed), false);
+  harness.window.location.pathname = shortPath;
+  row.isConnected = false;
+  assert.equal(harness.scrollBlocked(feed), false);
+  row.isConnected = true;
+  const controller = harness.window.__shortsAutoNextSafe2;
+  controller.state.enabled = false;
+  assert.equal(harness.scrollBlocked(feed), false);
+  controller.state.enabled = true;
+  controller.stop();
+  assert.equal(harness.scrollBlocked(feed), false);
+});
 
 function makeEndedShort() {
   return makeShort({

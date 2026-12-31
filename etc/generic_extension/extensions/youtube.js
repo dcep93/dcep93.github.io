@@ -787,14 +787,52 @@ function init_scroll_button(reason = "manual") {
     }
   }
 
+  // Chrome re-snaps the feed after a resize. Deep in the feed, the new
+  // scrollTop can be a whole Short away in the old layout. Keep YouTube
+  // from treating that adjustment as navigation when the same row is aligned.
+  let anchor = null;
+
+  function remember_position(selection, path) {
+    const row = selection?.item.closest("#shorts-inner-container > div");
+    // A poll may run between reflow and the scroll event. Keep the old
+    // geometry until the adjustment has actually been handled.
+    if (anchor && anchor.row === row && anchor.path === path) return;
+    const feed = row?.closest("#shorts-container");
+    anchor =
+      feed && Math.abs(feed.scrollTop - row.offsetTop) < 1
+        ? { row, feed, path, top: row.offsetTop, height: innerHeight }
+        : null;
+  }
+
+  function on_feed_scroll(event) {
+    if (!anchor || !STATE.enabled || event.target !== anchor.feed) return;
+    const { row, feed, path, top, height } = anchor;
+    if (
+      height === innerHeight ||
+      path !== short_identity() ||
+      !row.isConnected ||
+      row.offsetTop === top ||
+      Math.abs(feed.scrollTop - row.offsetTop) >= 1
+    ) return;
+
+    event.stopPropagation();
+    if (event.type === "scrollend") {
+      log("resize-anchored", { path, top, newTop: row.offsetTop });
+      anchor.top = row.offsetTop;
+      anchor.height = innerHeight;
+    }
+  }
+
   function poll_tick() {
     try {
       if (STATE.stopped) return;
       if (!STATE.enabled) {
+        anchor = null;
         flow.cancel("disabled");
         return;
       }
       if (!is_shorts_url()) {
+        anchor = null;
         flow.cancel("left-shorts");
         return;
       }
@@ -803,6 +841,7 @@ function init_scroll_button(reason = "manual") {
       if (!sig) return;
       const selection = get_visible_selection();
       const v = selection?.video;
+      remember_position(selection, sig);
       STATE.timing = timingRecorder.observe(selection, sig);
 
       if (flow.observe(sig)) {
@@ -855,7 +894,10 @@ function init_scroll_button(reason = "manual") {
 
   function stop_all() {
     STATE.stopped = true;
+    anchor = null;
     flow.cancel("stopped");
+    window.removeEventListener("scroll", on_feed_scroll, true);
+    window.removeEventListener("scrollend", on_feed_scroll, true);
     try {
       if (STATE.pollId) clearInterval(STATE.pollId);
     } catch {}
@@ -869,6 +911,8 @@ function init_scroll_button(reason = "manual") {
 
   // Start
   try {
+    window.addEventListener("scroll", on_feed_scroll, true);
+    window.addEventListener("scrollend", on_feed_scroll, true);
     poll_ui();
 
     STATE.uiPollId = setInterval(poll_ui, CFG.uiPollMs);
