@@ -239,7 +239,7 @@ function create_short_timing_recorder({
   let history = [];
   let lastLogAt = -Infinity;
   return {
-    observe(selection, path, threshold) {
+    observe(selection, path) {
       if (!selection) {
         if (previous)
           emit("selection-lost", {
@@ -272,7 +272,6 @@ function create_short_timing_recorder({
         currentTime,
         duration,
         remaining,
-        threshold,
         progress:
           duration > 0 && currentTime !== null ? currentTime / duration : null,
         playbackRate: video.playbackRate,
@@ -402,17 +401,10 @@ function init_scroll_button(reason = "manual") {
     window.__shortsAutoNextSafe2?.stop?.();
   } catch {}
 
-  // Fix for speed changes:
-  // - don't rely on timeupdate frequency (it can get weird under rate changes / throttling)
-  // - instead, poll *video time* at a steady interval and trigger when remaining <= dynamicThreshold
   const CFG = {
     pollMs: 120, // steady poll cadence
     uiPollMs: 1500, // slow UI poll for toggle insertion
     advanceAttemptIntervalMs: 500,
-    minThresholdSec: 0.15, // absolute floor
-    thresholdFrac: 0.02, // 2% of duration (helps for very short clips)
-    maxThresholdSec: 0.4, // absolute ceiling
-    minProgressFrac: 0.995, // avoid early advances when duration metadata shifts
     minLikeCount: 1000,
     lowLikeInitialDelayMs: 700,
     lowLikeRetryMs: 300,
@@ -423,8 +415,6 @@ function init_scroll_button(reason = "manual") {
     enabled: true,
     pollId: null,
     uiPollId: null,
-    lastSig: "",
-    lastRemaining: null,
     toggleBtn: null,
     likeCheckInFlightSig: "",
     stopped: false,
@@ -561,16 +551,6 @@ function init_scroll_button(reason = "manual") {
     } catch {
       return "";
     }
-  }
-
-  function dynamic_threshold_sec(duration) {
-    // threshold scales a bit with duration so we don't miss short vids,
-    // but bounded so we don't trigger too early on long ones.
-    const t = Math.max(
-      CFG.minThresholdSec,
-      Math.min(CFG.maxThresholdSec, duration * CFG.thresholdFrac),
-    );
-    return t;
   }
 
   function get_active_short_item(v = get_active_video()) {
@@ -816,8 +796,6 @@ function init_scroll_button(reason = "manual") {
       }
       if (!is_shorts_url()) {
         flow.cancel("left-shorts");
-        STATE.lastSig = "";
-        STATE.lastRemaining = null;
         return;
       }
 
@@ -825,16 +803,9 @@ function init_scroll_button(reason = "manual") {
       if (!sig) return;
       const selection = get_visible_selection();
       const v = selection?.video;
-      const threshold =
-        v && Number.isFinite(v.duration)
-          ? dynamic_threshold_sec(v.duration)
-          : null;
-      STATE.timing = timingRecorder.observe(selection, sig, threshold);
-      if (!STATE.timing || STATE.timing.changed) STATE.lastRemaining = null;
+      STATE.timing = timingRecorder.observe(selection, sig);
 
       if (flow.observe(sig)) {
-        STATE.lastSig = sig;
-        STATE.lastRemaining = null;
         log("auto-advanced destination", sig);
       }
 
@@ -853,46 +824,21 @@ function init_scroll_button(reason = "manual") {
         return;
       }
 
-      if (sig !== STATE.lastSig) {
-        STATE.lastSig = sig;
-        STATE.lastRemaining = null;
-        log("video changed", sig, "playbackRate=", v?.playbackRate);
-      }
-
-      if ((v.paused && !v.ended) || v.seeking) {
-        STATE.lastRemaining = null;
-        return;
-      }
-
-      const dur = Number(v.duration);
-      const t = Number(v.currentTime);
-      if (!isFinite(dur) || dur <= 0) return;
-      if (!isFinite(t) || t < 0) return;
-
-      const remaining = dur - t;
-      const progress = t / dur;
-
-      // Key part for playbackRate changes:
-      // Require that remaining is (a) below threshold AND (b) trending downward or stable,
-      // so we don't false-trigger on seeks/buffer jumps.
-      const prev = STATE.lastRemaining;
-      STATE.lastRemaining = remaining;
-
-      const trendingDown = prev == null ? true : remaining <= prev + 0.05;
-      const loopCompleted = completed_short_loop(STATE.timing);
-
+      // Even a small remaining-time allowance can cut off the last word.
+      // Looping Shorts normally wrap to the start without setting ended.
+      const { sample } = STATE.timing;
       if (
-        loopCompleted ||
-        ((v.ended || (remaining <= threshold && trendingDown)) &&
-          progress >= CFG.minProgressFrac)
-      ) {
-        const reason = `${loopCompleted ? "completed-loop" : "near-end"}(poll) rem=${remaining.toFixed(
-          3,
-        )} thr=${threshold.toFixed(3)} rate=${v.playbackRate}`;
-        if (flow.start_advance(sig, reason)) {
-          log("advancing...", reason);
-          attempt_advance(sig);
-        }
+        sample.seeking ||
+        !(sample.duration > 0) ||
+        sample.currentTime === null ||
+        sample.currentTime < 0
+      ) return;
+      if (!sample.ended && !completed_short_loop(STATE.timing)) return;
+
+      const reason = sample.ended ? "ended(poll)" : "completed-loop(poll)";
+      if (flow.start_advance(sig, reason)) {
+        log("advancing...", reason);
+        attempt_advance(sig);
       }
     } catch (e) {
       warn("poll_tick crashed", e);

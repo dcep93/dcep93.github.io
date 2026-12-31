@@ -178,23 +178,23 @@ test("timing recorder retains bounded history and records duration and source ch
   );
   let result;
   for (let i = 0; i < 20; i++) {
-    result = recorder.observe(selection, shortPath, 0.4);
+    result = recorder.observe(selection, shortPath);
     clock += 1000;
   }
   assert.equal(result.history.length, 15);
   short.video.duration = 70;
-  result = recorder.observe(selection, shortPath, 0.4);
+  result = recorder.observe(selection, shortPath);
   assert.equal(events.at(-1).event, "duration-changed");
   assert.equal(events.at(-1).data.previous.duration, 58);
   assert.equal(result.sample.remaining, 22);
   short.video.currentSrc = "blob:replacement";
-  result = recorder.observe(selection, shortPath, 0.4);
+  result = recorder.observe(selection, shortPath);
   assert.equal(result.changed, true);
   assert.equal(result.previous, null);
   assert.equal(result.history.length, 1);
-  assert.equal(recorder.observe(null, shortPath, null), null);
+  assert.equal(recorder.observe(null, shortPath), null);
   assert.equal(events.at(-1).event, "selection-lost");
-  assert.equal(recorder.observe(selection, shortPath, 0.4).previous, null);
+  assert.equal(recorder.observe(selection, shortPath).previous, null);
 });
 
 function makePollingHarness(shorts, extraVideos = []) {
@@ -260,10 +260,14 @@ function makePollingHarness(shorts, extraVideos = []) {
   };
 }
 
+function makeEndedShort() {
+  return makeShort({
+    videoProps: { currentTime: 58, loop: false, ended: true, paused: true },
+  });
+}
+
 test("advances using the active Shorts navigation control hidden by responsive layout", () => {
-  const harness = makePollingHarness([
-    makeShort({ videoProps: { currentTime: 57.9 } }),
-  ]);
+  const harness = makePollingHarness([makeEndedShort()]);
   Object.assign(harness.button, makeElement({ width: 0, height: 0 }));
   harness.tick();
   assert.equal(harness.clicks(), 1);
@@ -271,9 +275,7 @@ test("advances using the active Shorts navigation control hidden by responsive l
 
 test("does not click disabled, ambiguous, or unrelated hidden navigation controls", () => {
   for (const variant of ["disabled", "ambiguous", "unrelated"]) {
-    const harness = makePollingHarness([
-      makeShort({ videoProps: { currentTime: 57.9 } }),
-    ]);
+    const harness = makePollingHarness([makeEndedShort()]);
     Object.assign(harness.button, makeElement({ width: 0, height: 0 }));
     if (variant === "disabled") harness.button.disabled = true;
     if (variant === "ambiguous") harness.controls.push({ ...harness.button });
@@ -284,9 +286,7 @@ test("does not click disabled, ambiguous, or unrelated hidden navigation control
 });
 
 test("ignores Next buttons outside the active Shorts root and retries when its control returns", () => {
-  const harness = makePollingHarness([
-    makeShort({ videoProps: { currentTime: 57.9 } }),
-  ]);
+  const harness = makePollingHarness([makeEndedShort()]);
   harness.unrelatedControls.push({ ...harness.button });
   harness.controls.length = 0;
   harness.tick();
@@ -301,7 +301,33 @@ test("ignores Next buttons outside the active Shorts root and retries when its c
   assert.equal(harness.clicks(), 1);
 });
 
-test("advances after a looping Short skips the final polling window", () => {
+test("waits through the final frames seen in Chrome before advancing on a loop", () => {
+  for (const [duration, previous, current] of [
+    [41.801, 41.569168, 41.693015],
+    [142.921, 142.422061, 142.537791],
+    [41.161, 40.841764, 40.96684],
+    [36.801, 36.616854, 36.737557],
+  ]) {
+    const short = makeShort({ videoProps: { duration, currentTime: previous } });
+    const harness = makePollingHarness([short]);
+    harness.tick();
+    short.video.currentTime = current;
+    while (short.video.currentTime < duration) {
+      harness.tick();
+      assert.equal(
+        harness.clicks(),
+        0,
+        `still playing at ${short.video.currentTime}`,
+      );
+      short.video.currentTime += 0.12;
+    }
+    short.video.currentTime -= duration;
+    harness.tick();
+    assert.equal(harness.clicks(), 1);
+  }
+});
+
+test("advances after a looping Short wraps at different playback rates", () => {
   for (const rate of [1, 2, 4]) {
     const short = makeShort({
       videoProps: { duration: 10, currentTime: 9.9, playbackRate: rate },
@@ -317,7 +343,14 @@ test("advances after a looping Short skips the final polling window", () => {
 
 test("does not mistake rewinds, metadata changes, or interrupted observations for completed loops", () => {
   for (const variant of [
-    "rewind", "duration", "source", "paused", "seeking", "stale", "disabled",
+    "rewind",
+    "duration",
+    "source",
+    "invalid-time",
+    "paused",
+    "seeking",
+    "stale",
+    "disabled",
   ]) {
     const short = makeShort({
       videoProps: { duration: 10, currentTime: variant === "rewind" ? 8 : 9.9 },
@@ -325,6 +358,7 @@ test("does not mistake rewinds, metadata changes, or interrupted observations fo
     const harness = makePollingHarness([short]);
     harness.tick();
     short.video.currentTime = 0.02;
+    if (variant === "invalid-time") short.video.currentTime = NaN;
     if (variant === "duration") short.video.duration = 12;
     if (variant === "source") short.video.currentSrc = "blob:new";
     if (variant === "paused") short.video.paused = true;
@@ -338,13 +372,11 @@ test("does not mistake rewinds, metadata changes, or interrupted observations fo
 });
 
 test("advances when a non-looping video ends and the browser marks it paused", () => {
-  const harness = makePollingHarness([
-    makeShort({
-      videoProps: {
-        duration: 10, currentTime: 10, loop: false, ended: true, paused: true,
-      },
-    }),
-  ]);
+  const short = makeShort({ videoProps: { currentTime: 57.99, loop: false } });
+  const harness = makePollingHarness([short]);
+  harness.tick();
+  assert.equal(harness.clicks(), 0);
+  Object.assign(short.video, { currentTime: 58, ended: true, paused: true });
   harness.tick();
   assert.equal(harness.clicks(), 1);
 });
@@ -352,27 +384,30 @@ test("advances when a non-looping video ends and the browser marks it paused", (
 test("polling ignores a hidden player's ending while the visible Short has ten seconds left", () => {
   const hidden = makeShort({
     layout: { top: -700 },
-    videoProps: { currentTime: 57.827 },
+    videoProps: { currentTime: 58, loop: false, ended: true, paused: true },
   });
   const visible = makeShort();
   const harness = makePollingHarness([hidden, visible]);
   harness.tick();
   assert.equal(harness.clicks(), 0);
-  visible.video.currentTime = 57.827;
+  visible.video.currentTime = 57.9;
+  harness.tick();
+  assert.equal(harness.clicks(), 0);
+  visible.video.currentTime = 0.02;
   harness.tick();
   assert.equal(harness.clicks(), 1);
   const log = harness.logs.find((args) => args[1] === "advance-timing");
   assert.equal(typeof log[2], "string");
   const details = JSON.parse(log[2]);
-  assert.equal(details.sample.currentTime, 57.827);
+  assert.equal(details.previous.currentTime, 57.9);
+  assert.equal(details.sample.currentTime, 0.02);
   assert.equal(details.sample.duration, 58);
   assert.equal(details.sample.rendererPath, shortPath);
   assert.equal(details.sample.videoId, 1);
   assert.equal(details.history[0].currentTime, 48);
-  assert.equal(details.sample.threshold, 0.4);
   assert.equal(details.sample.paused, false);
   assert.ok(details.sample.timestamp);
-  assert.match(details.reason, /near-end/);
+  assert.match(details.reason, /completed-loop/);
 });
 
 test("paused and seeking visible players never start a completion advance", () => {
@@ -386,7 +421,7 @@ test("paused and seeking visible players never start a completion advance", () =
 });
 
 test("replacing the visible player cancels a pending navigation retry", () => {
-  const first = makeShort({ videoProps: { currentTime: 57.9 } });
+  const first = makeEndedShort();
   const shorts = [first];
   const harness = makePollingHarness(shorts);
   harness.tick();
